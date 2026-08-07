@@ -27,12 +27,30 @@ on:
         type: string
         default: "."
       variants:
-        description: "Comma-separated list of variants to build."
+        description: |
+          Comma-separated list of variants to build. Recognised values:
+          darwin-arm64, linux-amd64, linux-arm64, windows-x86_64.
         type: string
         # darwin-arm64 + linux-amd64 + linux-arm64 covers every GitHub-
         # hosted runner family currently available for public repos.
-        # macOS Intel and Windows are not in the default set — callers
-        # that need them can pass an explicit `variants:` list.
+        # macOS Intel is not in the default set — callers that need it
+        # can pass an explicit `variants:` list.
+        #
+        # `windows-x86_64` is supported but deliberately NOT default.
+        # There is no Nix for Windows, so it is CROSS-compiled from a
+        # Linux runner and its outputs live under a different attribute
+        # path — `packages.x86_64-windows.lgx-portable`, not the bare
+        # `.#lgx-portable`. That attribute only exists when the module's
+        # own flake resolves a logos-module-builder whose mkLogosModule
+        # declares the x86_64-windows target; a module pinning
+        # module-builder at a release tag has NO Windows attribute at
+        # all. Defaulting it on would turn every existing catalog entry
+        # into a "partial release, missing windows-x86_64".
+        #
+        # The spelling is `windows-x86_64` EXACTLY. lgpm's
+        # platformVariantsToTry() defines alias fallbacks for the linux
+        # family only, so a package labelled `windows-amd64` or `win-x64`
+        # would be listed by the catalog and then never install.
         default: "darwin-arm64,linux-amd64,linux-arm64"
       signing_mode:
         description: "One of: none, inline, external."
@@ -172,6 +190,22 @@ jobs:
           for v in "${V[@]:-}"; do
             t="${v//[[:space:]]/}"
             [[ -z "$t" ]] && continue
+            # Reject any variant the build job does not know how to map.
+            # This is load-bearing, not defensive politeness: the build
+            # job picks its runner and its nix attribute with catch-all
+            # fallbacks (`|| 'ubuntu-latest'` and `*) .#lgx-portable`),
+            # so an unrecognised token like `windows-amd64` or a typo'd
+            # `darwin-arm64x` would NOT fail — it would quietly build a
+            # LINUX package, label it with the bogus variant name, and
+            # publish it. The catalog would then offer a package that
+            # can never install. Fail here, at the typo.
+            case "$t" in
+              darwin-arm64|linux-amd64|linux-arm64|windows-x86_64) ;;
+              *)
+                echo "::error::unknown variant '$t' (expected one of: darwin-arm64, linux-amd64, linux-arm64, windows-x86_64)"
+                exit 1
+                ;;
+            esac
             arr+="\"$t\","
           done
           arr="${arr%,}]"
@@ -230,14 +264,34 @@ jobs:
       fail-fast: false
       matrix:
         variant: ${{ fromJson(needs.setup.outputs.variants) }}
-        include:
-          - variant: darwin-arm64
-            runs-on: macos-latest          # Apple silicon
-          - variant: linux-amd64
-            runs-on: ubuntu-latest         # x86_64
-          - variant: linux-arm64
-            runs-on: ubuntu-24.04-arm      # Public GitHub arm64 runner (GA'd 2025)
-    runs-on: ${{ matrix.runs-on }}
+    # Variant -> runner, as an EXPRESSION rather than the `include:` list
+    # this used to be. Two reasons, one new and one pre-existing:
+    #
+    #  * windows-x86_64 could not be added as a 4th `include:` entry. An
+    #    include object whose keys cannot be merged into an existing
+    #    combination without overwriting an original matrix value CREATES
+    #    A NEW COMBINATION instead. Since `variant` is the original matrix
+    #    key, a `- variant: windows-x86_64` include matches nothing in the
+    #    default 3-variant list and would therefore add a phantom Windows
+    #    job to EVERY caller of this workflow — including the 13 catalog
+    #    modules that have no Windows attribute and would just go red.
+    #  * the same rule already misfires today in the other direction: a
+    #    caller narrowing `variants:` to e.g. "linux-amd64" gets phantom
+    #    darwin-arm64 and linux-arm64 jobs from the two unmatched
+    #    includes. No current caller narrows the list, so nobody has hit
+    #    it. Dropping `include:` fixes that too.
+    #
+    # Anything not named here falls through to ubuntu-latest, which is
+    # why the setup job hard-rejects unknown variant strings — see the
+    # allowlist there.
+    # NB: the continuation lines below MUST keep the same indentation as
+    # the first. A more-indented line in a `>-` folded scalar is kept
+    # verbatim, newline and all, which would embed literal "\n" inside
+    # the ${{ }} expression.
+    runs-on: >-
+      ${{ matrix.variant == 'darwin-arm64' && 'macos-latest'
+      || matrix.variant == 'linux-arm64' && 'ubuntu-24.04-arm'
+      || 'ubuntu-latest' }}
     steps:
       # Same full-clone + single-submodule rationale as the setup job:
       # Nix flake inputs that reference the local working tree refuse a
@@ -263,6 +317,19 @@ jobs:
           else
             git submodule update --init --recursive -- "${MODULE_PATH}"
           fi
+      # The mingw cross closure (a full Qt 6.11 — qtbase, qtdeclarative,
+      # qtsvg, qtremoteobjects — plus icu4c, boost, glib, harfbuzz) is
+      # roughly 9 GiB, and ubuntu-latest ships only ~14 GiB free, most of
+      # it preinstalled toolchains this build never touches. Reclaim them
+      # BEFORE /nix/store exists. Native variants substitute nearly
+      # everything from cache and don't need this, so keep it scoped.
+      - name: Free disk space (Windows cross only)
+        if: matrix.variant == 'windows-x86_64'
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "${AGENT_TOOLSDIRECTORY:-}" || true
+          df -h /
       # DeterminateSystems' installer rather than cachix/install-nix-action@v25,
       # which trips over the macos-latest runner's pre-provisioned _nixbld*
       # users (`<dscl_cmd> DS Error: -14135 (eDSRecordAlreadyExists)`).
@@ -301,13 +368,127 @@ jobs:
           # as "Not Available" / BuildFlavorMismatch. The portable
           # bundle is self-contained and uses the canonical variant
           # names that match what the package manager expects.
-          nix build .#lgx-portable --print-out-paths --no-link > .lgx-out
+          #
+          # Native variants build the bare `.#lgx-portable`, which nix
+          # resolves against the RUNNER'S OWN system. Windows cannot work
+          # that way: on a Linux runner `.#lgx-portable` resolves to
+          # packages.x86_64-linux.lgx-portable, i.e. a LINUX package that
+          # would then be uploaded under the windows-x86_64 artifact name
+          # — a silent wrong-artifact success that `nix build` exits 0 on
+          # and `lgx verify` accepts. The cross outputs are a separate
+          # per-system attrset and must be named explicitly.
+          case "${{ matrix.variant }}" in
+            windows-x86_64) attr='.#packages.x86_64-windows.lgx-portable' ;;
+            *)              attr='.#lgx-portable' ;;
+          esac
+          echo "building $attr"
+          nix build "$attr" --print-out-paths --no-link > .lgx-out
           # The lgx build output is a single .lgx file in the result dir.
           out=$(cat .lgx-out)
           lgx=$(find "$out" -maxdepth 2 -name '*.lgx' | head -n1)
           if [[ -z "$lgx" ]]; then echo "::error::nix build produced no .lgx"; exit 1; fi
           mkdir -p "$GITHUB_WORKSPACE/_artifacts"
           cp "$lgx" "$GITHUB_WORKSPACE/_artifacts/${{ needs.setup.outputs.module_name }}-${{ matrix.variant }}.lgx"
+
+      # Cross-build gate. The native variants are self-checking — a macOS
+      # runner cannot emit a Linux package — but a cross build can succeed
+      # while producing the wrong thing, and `nix build`'s exit code sees
+      # none of it. Both failure modes below are real ones hit while
+      # porting this stack to Windows: an install rule with no else-branch
+      # that copied nothing and exited 0, and a bundler that fell through
+      # to `linux-amd64` because under a mingw package set both isDarwin
+      # and isAarch64 are false. Each would sail through `lgx verify`
+      # (structurally valid!) and `lgx merge`, landing an empty or
+      # Linux-labelled package in the catalog. Assert the real contents
+      # here, where the failure is still attributable to one variant.
+      #
+      # Every assertion fails on an EMPTY input set: a gate that passes
+      # vacuously on zero payload files reproduces the bug it exists for.
+      - name: Gate — the .lgx really is a Windows package
+        if: matrix.variant == 'windows-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          lgxf="$GITHUB_WORKSPACE/_artifacts/${{ needs.setup.outputs.module_name }}-${{ matrix.variant }}.lgx"
+          [[ -s "$lgxf" ]] || { echo "::error::no .lgx produced (missing or zero bytes)"; exit 1; }
+
+          # Read the tar index ONCE into a variable instead of piping
+          # `tar tzf ... | grep -q` per check. Under `pipefail` a matching
+          # `grep -q` exits immediately, SIGPIPEs tar, and the pipeline
+          # returns 141 — so `if tar ... | grep -q <bad thing>` is FALSE
+          # exactly when the bad thing IS present, and the check passes
+          # silently. That is not theoretical: it is how the first draft
+          # of this gate accepted a linux+windows package.
+          listing=$(tar tzf "$lgxf")
+
+          # `windows-x86_64` is the exact string lgpm computes for this
+          # platform, and it has no alias fallback. A contract, not a
+          # style preference.
+          if ! grep -q '^variants/windows-x86_64/' <<<"$listing"; then
+            echo "::error::.lgx has no variants/windows-x86_64/ — wrong or missing variant label"
+            echo "$listing"; exit 1
+          fi
+          if grep -qE '^variants/(linux|darwin)' <<<"$listing"; then
+            echo "::error::.lgx carries a non-Windows variant"
+            echo "$listing"; exit 1
+          fi
+
+          # Entry names alone are not enough — a zero-byte payload
+          # satisfies the greps above. Unpack and look at the bytes.
+          workdir=$(mktemp -d)
+          tar xzf "$lgxf" -C "$workdir"
+          vdir="$workdir/variants/windows-x86_64"
+
+          # What the package CLAIMS to ship. A core or universal-C++
+          # module names its plugin in `main`; a QML-only ui_qml package
+          # legitimately has an empty `main` map (it ships .qml + assets
+          # and no binary at all), so asserting a PE unconditionally would
+          # fail a perfectly valid package. Take the expectation from the
+          # manifest rather than guessing from the module type.
+          main_entry=$(jq -r '.main["windows-x86_64"] // ""' "$workdir/manifest.json")
+
+          pe=0
+          payload=0
+          while IFS= read -r f; do
+            rel="${f#"$vdir/"}"
+            [[ -s "$f" ]] || { echo "::error::empty payload file: $rel"; exit 1; }
+            desc=$(file -b "$f")
+            # Catches what a *.dll/*.exe filter is blind to: a HOST-NATIVE
+            # binary that got installed under the cross target.
+            case "$desc" in
+              *ELF*|*Mach-O*)
+                echo "::error::$rel is a NATIVE binary, not a PE: $desc"
+                exit 1 ;;
+            esac
+            case "$f" in
+              *.dll|*.exe)
+                if ! grep -q 'PE32+' <<<"$desc" || ! grep -q 'x86-64' <<<"$desc"; then
+                  echo "::error::$rel is not a 64-bit PE: $desc"
+                  exit 1
+                fi
+                pe=$((pe + 1)) ;;
+            esac
+            payload=$((payload + 1))
+          done < <(find "$vdir" -type f)
+
+          [[ "$payload" -gt 0 ]] || {
+            echo "::error::variants/windows-x86_64/ is empty — the install rule shipped nothing"
+            exit 1
+          }
+          if [[ -n "$main_entry" ]]; then
+            [[ -s "$vdir/$main_entry" ]] || {
+              echo "::error::manifest declares main '$main_entry' for windows-x86_64, but it is missing or empty"
+              find "$vdir" -type f; exit 1
+            }
+            if ! file -b "$vdir/$main_entry" | grep -q 'PE32+'; then
+              echo "::error::declared main '$main_entry' is not a PE: $(file -b "$vdir/$main_entry")"
+              exit 1
+            fi
+            echo "verified main=$main_entry, $pe 64-bit PE file(s), $payload payload file(s)"
+          else
+            echo "::notice::no windows-x86_64 main entry (QML-only package); verified $payload payload file(s)"
+          fi
+
       # Artifact name MUST include the module name. The umbrella
       # `Release all modules` workflow fans out a matrix over every
       # submodule, and all 13 module pipelines run inside one shared
